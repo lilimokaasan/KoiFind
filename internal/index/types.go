@@ -50,11 +50,108 @@ type VolumeIndex struct {
 	DirByPath    map[string]int32
 	FRNToDir     map[uint64]int32
 	FRNToFile    map[uint64]int32
-	ActiveFiles  int
-	ActiveDirs   int
-	USNJournalID uint64
-	LastUSN      int64
-	Source       string
+	ActiveFiles   int
+	ActiveDirs    int
+	USNJournalID  uint64
+	LastUSN       int64
+	Source        string
+	Generation    uint64
+	dirEntryCache map[int32]map[string]int
+}
+
+const maxCachedDirs = 256
+
+func equalFoldBytesString(b []byte, lowerTarget string) bool {
+	if len(b) != len(lowerTarget) {
+		nonASCII := false
+		for i := 0; i < len(b); i++ {
+			if b[i] >= 0x80 {
+				nonASCII = true
+				break
+			}
+		}
+		if !nonASCII {
+			for i := 0; i < len(lowerTarget); i++ {
+				if lowerTarget[i] >= 0x80 {
+					nonASCII = true
+					break
+				}
+			}
+		}
+		if !nonASCII {
+			return false
+		}
+		return strings.EqualFold(string(b), lowerTarget)
+	}
+	for i := 0; i < len(b); i++ {
+		c1 := b[i]
+		c2 := lowerTarget[i]
+		if c1 >= 0x80 || c2 >= 0x80 {
+			return strings.EqualFold(string(b), lowerTarget)
+		}
+		if c1 >= 'A' && c1 <= 'Z' {
+			c1 += 'a' - 'A'
+		}
+		if c2 >= 'A' && c2 <= 'Z' {
+			c2 += 'a' - 'A'
+		}
+		if c1 != c2 {
+			return false
+		}
+	}
+	return true
+}
+
+func dirCacheKey(name string, isDir bool) string {
+	if isDir {
+		return "d:" + strings.ToLower(name)
+	}
+	return "f:" + strings.ToLower(name)
+}
+
+func (v *VolumeIndex) ensureDirCacheLocked(parentID int32) map[string]int {
+	if v.dirEntryCache != nil {
+		if m, ok := v.dirEntryCache[parentID]; ok {
+			return m
+		}
+	}
+	if v.dirEntryCache == nil || len(v.dirEntryCache) >= maxCachedDirs {
+		v.dirEntryCache = make(map[int32]map[string]int, 16)
+	}
+	m := make(map[string]int)
+	for i := range v.Files {
+		e := &v.Files[i]
+		if e.Flags&FlagDeleted != 0 || e.ParentID != parentID {
+			continue
+		}
+		key := dirCacheKey(v.NameStringLocked(i), e.Flags&FlagIsDir != 0)
+		m[key] = i
+	}
+	v.dirEntryCache[parentID] = m
+	return m
+}
+
+// FindEntryInDirLocked returns the index of an active entry with the given name and type in parentID in O(1) amortized time.
+// Caller must hold v.mu.Lock().
+func (v *VolumeIndex) FindEntryInDirLocked(parentID int32, name string, isDir bool) (int, bool) {
+	m := v.ensureDirCacheLocked(parentID)
+	key := dirCacheKey(name, isDir)
+	idx, ok := m[key]
+	if !ok {
+		return -1, false
+	}
+	if idx < 0 || idx >= len(v.Files) || v.Files[idx].Flags&FlagDeleted != 0 {
+		delete(m, key)
+		return -1, false
+	}
+	return idx, true
+}
+
+// EvictDirCacheLocked removes dirID from the per-directory lookup cache. Caller must hold v.mu.Lock().
+func (v *VolumeIndex) EvictDirCacheLocked(dirID int32) {
+	if v.dirEntryCache != nil {
+		delete(v.dirEntryCache, dirID)
+	}
 }
 
 // NewVolumeIndex initializes an empty VolumeIndex for drive/root.
@@ -212,7 +309,7 @@ func (v *VolumeIndex) FindDirLocked(relDir string) (int32, bool) {
 			}
 			start := int(d.NameOff)
 			end := start + int(d.NameLen)
-			if start >= 0 && end <= len(v.NameBlob) && strings.EqualFold(string(v.NameBlob[start:end]), seg) {
+			if start >= 0 && end <= len(v.NameBlob) && equalFoldBytesString(v.NameBlob[start:end], seg) {
 				foundID = d.ID
 				break
 			}
@@ -364,6 +461,11 @@ func (v *VolumeIndex) AddEntryLocked(name string, parentID int32, size int64, mo
 		}
 		v.FRNToFile[frn] = int32(idx)
 	}
+	if v.dirEntryCache != nil {
+		if m, ok := v.dirEntryCache[parentID]; ok {
+			m[dirCacheKey(name, isDir)] = idx
+		}
+	}
 	return idx
 }
 
@@ -377,6 +479,14 @@ func (v *VolumeIndex) MarkDeletedLocked(idx int) {
 		return
 	}
 	e.Flags |= FlagDeleted
+	if v.dirEntryCache != nil {
+		if m, ok := v.dirEntryCache[e.ParentID]; ok {
+			key := dirCacheKey(v.NameStringLocked(idx), e.Flags&FlagIsDir != 0)
+			if cur, exists := m[key]; exists && cur == idx {
+				delete(m, key)
+			}
+		}
+	}
 	if e.Flags&FlagIsDir != 0 {
 		if v.ActiveDirs > 0 {
 			v.ActiveDirs--
@@ -443,6 +553,8 @@ func (v *VolumeIndex) SnapshotSwap(
 	v.USNJournalID = journalID
 	v.LastUSN = lastUSN
 	v.Source = source
+	v.dirEntryCache = nil
+	v.Generation++
 }
 
 // RLock / RUnlock / Lock / Unlock expose locking for search and watchers.

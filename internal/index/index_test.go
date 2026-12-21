@@ -2,6 +2,7 @@ package index
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -187,5 +188,158 @@ func TestUpsertPathAddsFileImmediately(t *testing.T) {
 	}
 	if meta.Name != "pasted_note.md" || meta.Size != 8 {
 		t.Fatalf("unexpected meta: %+v", meta)
+	}
+}
+
+func TestWatchChromeDownloadRenameAndNoiseFilter(t *testing.T) {
+	root := t.TempDir()
+	downloads := filepath.Join(root, "Downloads")
+	if err := os.MkdirAll(downloads, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	vol := NewVolumeIndex(root)
+	vol.Lock()
+	otherDirID := vol.EnsureDirLocked("BulkFiles")
+	for i := 0; i < 150000; i++ {
+		vol.AddEntryLocked(fmt.Sprintf("synthetic_%d.bin", i), otherDirID, 128, 0, false, 0)
+	}
+	vol.Unlock()
+
+	opts := WalkOptions{}
+	matcher := newExcludeMatcher(opts.ExcludeDirs)
+	var pendingOld string
+
+	crPath := filepath.Join(downloads, "Unconfirmed 99123.crdownload")
+	zipPath := filepath.Join(downloads, "IrukaDrop_Fullset_Ver1.1.1.zip")
+	if err := os.WriteFile(crPath, []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	applyWatchEvent(vol, matcher, opts, fileActionAdded, `Downloads\Unconfirmed 99123.crdownload`, &pendingOld)
+	if err := os.Rename(crPath, zipPath); err != nil {
+		t.Fatal(err)
+	}
+	applyWatchEvent(vol, matcher, opts, fileActionRenamedOldName, `Downloads\Unconfirmed 99123.crdownload`, &pendingOld)
+	applyWatchEvent(vol, matcher, opts, fileActionRenamedNewName, `Downloads\IrukaDrop_Fullset_Ver1.1.1.zip`, &pendingOld)
+
+	// Repeat updates/creates/deletes against a 150k-entry volume and verify O(1) latency.
+	start := time.Now()
+	for i := 0; i < 200; i++ {
+		applyWatchEvent(vol, matcher, opts, fileActionModified, `Downloads\IrukaDrop_Fullset_Ver1.1.1.zip`, &pendingOld)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("200 watcher updates took %v, expected < 500ms", elapsed)
+	}
+
+	vol.RLock()
+	zipCount := 0
+	crCount := 0
+	for i := range vol.Files {
+		if vol.Files[i].Flags&FlagDeleted != 0 {
+			continue
+		}
+		nm := vol.NameStringLocked(i)
+		if nm == "IrukaDrop_Fullset_Ver1.1.1.zip" {
+			zipCount++
+		}
+		if nm == "Unconfirmed 99123.crdownload" {
+			crCount++
+		}
+	}
+	vol.RUnlock()
+
+	if zipCount != 1 {
+		t.Fatalf("active IrukaDrop_Fullset_Ver1.1.1.zip count = %d, want 1", zipCount)
+	}
+	if crCount != 0 {
+		t.Fatalf("active Unconfirmed 99123.crdownload count = %d, want 0", crCount)
+	}
+
+	noisy := []string{
+		`users\me\appdata\local\koifind\koifind.log`,
+		`users\me\appdata\local\google\chrome\user data\default\cache\cache_data\f_0001`,
+		`windows\prefetch\chrome.pf`,
+	}
+	for _, p := range noisy {
+		if !isNoisyWatchRelPath(p) {
+			t.Errorf("isNoisyWatchRelPath(%q) = false, want true", p)
+		}
+	}
+
+	notNoisy := []string{
+		`users\me\downloads\irukadrop_fullset_ver1.1.1.zip`,
+		`dev\myproj\gpucache\test.txt`,
+	}
+	for _, p := range notNoisy {
+		if isNoisyWatchRelPath(p) {
+			t.Errorf("isNoisyWatchRelPath(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestReconcileSubtreeSyncsNewAndDeletedFiles(t *testing.T) {
+	root := t.TempDir()
+	downloads := filepath.Join(root, "Downloads")
+	if err := os.MkdirAll(downloads, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldFile := filepath.Join(downloads, "old_file.zip")
+	keepFile := filepath.Join(downloads, "keep.txt")
+	if err := os.WriteFile(oldFile, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keepFile, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	vol := NewVolumeIndex(root)
+	if err := WalkVolume(context.Background(), vol, WalkOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate changes made while watcher was inactive.
+	if err := os.Remove(oldFile); err != nil {
+		t.Fatal(err)
+	}
+	newZip := filepath.Join(downloads, "IrukaDrop_Fullset_Ver1.1.1.zip")
+	if err := os.WriteFile(newZip, []byte("zipdata"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	extracted := filepath.Join(downloads, "extracted")
+	if err := os.MkdirAll(extracted, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extracted, "readme.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	changed := reconcileSubtree(context.Background(), vol, WalkOptions{}, downloads, "Downloads", 2, 5000)
+	if !changed {
+		t.Fatalf("reconcileSubtree returned changed=false, want true")
+	}
+
+	vol.RLock()
+	counts := map[string]int{}
+	for i := range vol.Files {
+		if vol.Files[i].Flags&FlagDeleted != 0 {
+			continue
+		}
+		counts[vol.NameStringLocked(i)]++
+	}
+	vol.RUnlock()
+
+	if counts["old_file.zip"] != 0 {
+		t.Fatalf("old_file.zip still active (%d)", counts["old_file.zip"])
+	}
+	if counts["keep.txt"] != 1 {
+		t.Fatalf("keep.txt count = %d, want 1", counts["keep.txt"])
+	}
+	if counts["IrukaDrop_Fullset_Ver1.1.1.zip"] != 1 {
+		t.Fatalf("IrukaDrop_Fullset_Ver1.1.1.zip count = %d, want 1", counts["IrukaDrop_Fullset_Ver1.1.1.zip"])
+	}
+	if counts["readme.txt"] != 1 {
+		t.Fatalf("readme.txt count = %d, want 1", counts["readme.txt"])
 	}
 }

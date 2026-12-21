@@ -135,6 +135,7 @@ func (e *Engine) startWatchOnly(parentCtx context.Context) {
 		}
 
 		watchingAny := false
+		var hotReconcileVols []*VolumeIndex
 		for _, v := range vols {
 			if e.elevated && CanAccessNTFS(v.Drive) && v.USNJournalID != 0 {
 				if err := StartUSNTailer(watchCtx, v, opts, e.broadcast); err == nil {
@@ -144,6 +145,8 @@ func (e *Engine) startWatchOnly(parentCtx context.Context) {
 			}
 			if err := WatchVolume(watchCtx, v, opts, e.broadcast); err == nil {
 				watchingAny = true
+				WatchHotDirs(watchCtx, v, opts, e.broadcast)
+				hotReconcileVols = append(hotReconcileVols, v)
 			} else {
 				logging.Warn("WatchVolume %s error: %v", v.Drive, err)
 			}
@@ -153,6 +156,21 @@ func (e *Engine) startWatchOnly(parentCtx context.Context) {
 		e.mu.Unlock()
 		e.broadcast()
 		logging.Info("using warm cached index + live watchers (watching=%v)", watchingAny)
+
+		if len(hotReconcileVols) > 0 {
+			changedAny := false
+			for _, v := range hotReconcileVols {
+				if watchCtx.Err() != nil {
+					break
+				}
+				if ReconcileHotDirs(watchCtx, v, opts) {
+					changedAny = true
+				}
+			}
+			if changedAny {
+				e.broadcast()
+			}
+		}
 	})
 }
 
@@ -270,6 +288,7 @@ func (e *Engine) startScan(parentCtx context.Context) {
 					e.mu.Unlock()
 				}
 				if wErr := WatchVolume(scanCtx, vol, opts, e.broadcast); wErr == nil {
+					WatchHotDirs(scanCtx, vol, opts, e.broadcast)
 					e.mu.Lock()
 					e.watching = true
 					e.mu.Unlock()
@@ -452,15 +471,11 @@ func (e *Engine) UpsertPath(fullPath string) (ItemMeta, error) {
 	if info.IsDir() {
 		vol.EnsureDirLocked(rel)
 	}
-	for i := range vol.Files {
-		fe := &vol.Files[i]
-		if fe.Flags&FlagDeleted == 0 && fe.ParentID == parentID && (fe.Flags&FlagIsDir != 0) == info.IsDir() {
-			if strings.EqualFold(vol.NameStringLocked(i), name) {
-				fe.Size = meta.Size
-				fe.ModSec = modSec
-				return meta, nil
-			}
-		}
+	if idx, ok := vol.FindEntryInDirLocked(parentID, name, info.IsDir()); ok {
+		fe := &vol.Files[idx]
+		fe.Size = meta.Size
+		fe.ModSec = modSec
+		return meta, nil
 	}
 	vol.AddEntryLocked(name, parentID, meta.Size, meta.ModTime, info.IsDir(), 0)
 	return meta, nil
