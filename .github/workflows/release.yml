@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "ui/package-lock.json"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: "go.mod"
+
+      - name: Resolve release tag
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Build & test KoiFind
+        shell: pwsh
+        run: |
+          .\build.ps1 -Version "${{ steps.ver.outputs.tag }}"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $sha = (Get-Content .\KoiFind.exe.sha256 -Raw).Trim()
+          $notes = @(
+            "### KoiFind $tag",
+            "",
+            "A lightweight, crash-proof Windows 11 frosted-glass file search launcher inspired by Everything and Listary.",
+            "",
+            "#### Key Features",
+            "- **Double-Tap ``Ctrl`` (``Ctrl × 2``) Global Launcher** with smooth native Win32 + CSS show/disappear glide & fade transitions (preserving Windows 11 Acrylic blur at rest).",
+            "- **Paste / Drop & Auto-Fill File Locator**: Paste (``Ctrl+V``) or drag-and-drop files to locate them immediately, copy their full path in one click, reveal in Explorer, and discover other copies on your PC. Freshly copied text or files also auto-fill on ``Ctrl × 2``.",
+            "- **Zero-Crash Hybrid Indexer**: Fast zero-admin parallel Win32 scanner + ``ReadDirectoryChangesW`` live watchers + optional NTFS MFT/USN service (``--install-service``).",
+            "- **Pastel Themes & Frosted-Glass UI**: Sakura Light, Soft Blue, Soft Yellow, Soft Mint, Soft Lavender, Sakura Night, Ocean Night, and Follow Windows — with Win11 DWM border/backdrop sync, clickable swatches, and optional drifting blossom petals.",
+            "- **Built-in GitHub Auto-Updater**: Checks ``lilimokaasan/KoiFind`` releases automatically (and from Settings / Tray -> **Check for Updates**), verifies Windows PE header + SHA-256 checksum, and atomically swaps & restarts ``KoiFind.exe``.",
+            "",
+            "#### Checksum",
+            "- ``$sha``"
+          ) -join "`n"
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          Set-Content -Path $notesPath -Value $notes -Encoding UTF8
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag .\KoiFind.exe .\KoiFind.exe.sha256 --clobber
+            gh release edit $tag --title "KoiFind $tag" --notes-file $notesPath --latest
+          } else {
+            gh release create $tag .\KoiFind.exe .\KoiFind.exe.sha256 --title "KoiFind $tag" --notes-file $notesPath --latest
+          }
