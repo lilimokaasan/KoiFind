@@ -1,0 +1,191 @@
+package index
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestWalkVolumeAndCacheRoundTrip(t *testing.T) {
+	root := t.TempDir()
+	mustMkdir := func(rel string) {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite := func(rel, content string) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite(`docs\readme.md`, "hello")
+	mustWrite(`images\樱花日记.png`, "pngbytes")
+	mustWrite(`node_modules\skip_me.js`, "skip")
+	mustMkdir(`empty_folder`)
+
+	vol := NewVolumeIndex(root)
+	err := WalkVolume(context.Background(), vol, WalkOptions{
+		ExcludeDirs: []string{"node_modules"},
+	})
+	if err != nil {
+		t.Fatalf("WalkVolume failed: %v", err)
+	}
+
+	files, dirs := vol.Counts()
+	if files != 2 {
+		t.Fatalf("files = %d, want 2 (excluded node_modules)", files)
+	}
+	if dirs < 3 {
+		t.Fatalf("dirs = %d, want >= 3 (docs, images, empty_folder)", dirs)
+	}
+
+	foundCJK := false
+	vol.RLock()
+	for i := range vol.Files {
+		name := vol.NameStringLocked(i)
+		if name == "樱花日记.png" {
+			got := vol.FullPathLocked(i)
+			want := filepath.Join(root, "images", "樱花日记.png")
+			if got != want {
+				t.Fatalf("FullPathLocked = %q, want %q", got, want)
+			}
+			foundCJK = true
+		}
+		if name == "skip_me.js" {
+			t.Fatalf("excluded file skip_me.js was indexed")
+		}
+	}
+	vol.RUnlock()
+	if !foundCJK {
+		t.Fatalf("CJK file 樱花日记.png not found in index")
+	}
+
+	cachePath := filepath.Join(t.TempDir(), "index.bin")
+	if err := SaveCache(cachePath, []*VolumeIndex{vol}); err != nil {
+		t.Fatalf("SaveCache failed: %v", err)
+	}
+	loaded, _, err := LoadCache(cachePath)
+	if err != nil {
+		t.Fatalf("LoadCache failed: %v", err)
+	}
+	if len(loaded) != 1 {
+		t.Fatalf("loaded volumes = %d, want 1", len(loaded))
+	}
+	lf, ld := loaded[0].Counts()
+	if lf != files || ld != dirs {
+		t.Fatalf("cache counts (%d,%d) != original (%d,%d)", lf, ld, files, dirs)
+	}
+}
+
+func TestWatchVolumeDetectsCreateRenameDelete(t *testing.T) {
+	root := t.TempDir()
+	vol := NewVolumeIndex(root)
+	opts := WalkOptions{}
+	if err := WalkVolume(context.Background(), vol, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	deltaCh := make(chan struct{}, 16)
+	if err := WatchVolume(ctx, vol, opts, func() {
+		select {
+		case deltaCh <- struct{}{}:
+		default:
+		}
+	}); err != nil {
+		t.Fatalf("WatchVolume failed: %v", err)
+	}
+
+	time.Sleep(150 * time.Millisecond)
+
+	testFile := filepath.Join(root, "live_sakura.txt")
+	if err := os.WriteFile(testFile, []byte("bloom"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	found := false
+	for time.Now().Before(deadline) {
+		vol.RLock()
+		for i := range vol.Files {
+			if vol.Files[i].Flags&FlagDeleted == 0 && vol.NameStringLocked(i) == "live_sakura.txt" {
+				found = true
+				break
+			}
+		}
+		vol.RUnlock()
+		if found {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !found {
+		t.Fatalf("watcher did not index created file live_sakura.txt in time")
+	}
+
+	renamedFile := filepath.Join(root, "live_sakura_renamed.txt")
+	if err := os.Rename(testFile, renamedFile); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	foundRenamed := false
+	oldGone := false
+	for time.Now().Before(deadline) {
+		vol.RLock()
+		hasOld := false
+		hasNew := false
+		for i := range vol.Files {
+			if vol.Files[i].Flags&FlagDeleted != 0 {
+				continue
+			}
+			nm := vol.NameStringLocked(i)
+			if nm == "live_sakura.txt" {
+				hasOld = true
+			}
+			if nm == "live_sakura_renamed.txt" {
+				hasNew = true
+			}
+		}
+		vol.RUnlock()
+		if !hasOld && hasNew {
+			oldGone = true
+			foundRenamed = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !oldGone || !foundRenamed {
+		t.Fatalf("watcher did not handle rename (oldGone=%v, foundRenamed=%v)", oldGone, foundRenamed)
+	}
+}
+
+func TestUpsertPathAddsFileImmediately(t *testing.T) {
+	root := t.TempDir()
+	volName := filepath.VolumeName(root)
+	eng := &Engine{
+		vols:       map[string]*VolumeIndex{volName: NewVolumeIndex(volName)},
+		driveOrder: []string{volName},
+	}
+
+	target := filepath.Join(root, "pasted_note.md")
+	if err := os.WriteFile(target, []byte("# KoiMoe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := eng.UpsertPath(target)
+	if err != nil {
+		t.Fatalf("UpsertPath failed: %v", err)
+	}
+	if meta.Name != "pasted_note.md" || meta.Size != 8 {
+		t.Fatalf("unexpected meta: %+v", meta)
+	}
+}

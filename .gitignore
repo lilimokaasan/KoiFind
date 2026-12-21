@@ -1,0 +1,17 @@
+# Binaries & build artifacts
+*.exe
+*.old
+*.tmp
+*.log
+*.sha256
+
+# Frontend dependencies
+ui/node_modules/
+
+# Embedded frontend build output (keep placeholder for go:embed)
+cmd/koifind/dist/*
+!cmd/koifind/dist/.gitkeep
+
+# Local editor / OS metadata
+.DS_Store
+Thumbs.db
