@@ -168,7 +168,7 @@ func (d *DoubleTapDetector) OnKey(vk uint32, isDown bool, now time.Time) bool {
 		return false
 	}
 
-	if !d.lastCleanRelease.IsZero() && now.Sub(d.lastCleanRelease) <= d.doubleTapInterval {
+	if !d.lastCleanRelease.IsZero() && d.downAt.Sub(d.lastCleanRelease) <= d.doubleTapInterval {
 		// Double-tap triggered! Reset so triple-tap doesn't double-fire.
 		d.lastCleanRelease = time.Time{}
 		return true
@@ -194,9 +194,22 @@ type GlobalHotkey struct {
 	fallbackMu     sync.RWMutex
 	fallbackHotkey string
 	onToggle       func()
+	onMouseDown    atomic.Pointer[func(x, y int32)]
 
 	threadID uint32
 	stopOnce sync.Once
+}
+
+// SetMouseDownHandler registers a non-blocking callback invoked on global mouse button down events.
+func (gh *GlobalHotkey) SetMouseDownHandler(fn func(x, y int32)) {
+	if gh == nil {
+		return
+	}
+	if fn == nil {
+		gh.onMouseDown.Store(nil)
+		return
+	}
+	gh.onMouseDown.Store(&fn)
 }
 
 var activeHotkey atomic.Pointer[GlobalHotkey]
@@ -331,7 +344,17 @@ func matchesFallback(fb string, vk uint32) bool {
 func lowLevelMouseProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 	if nCode >= 0 && wParam != wmMouseMove {
 		switch wParam {
-		case wmLButtonDown, wmRButtonDown, wmMButtonDown, wmMouseWheel, wmXButtonDown:
+		case wmLButtonDown, wmRButtonDown, wmMButtonDown, wmXButtonDown:
+			if gh := activeHotkey.Load(); gh != nil {
+				gh.detector.OnMouseActivity()
+				if lParam != 0 {
+					if cb := gh.onMouseDown.Load(); cb != nil && *cb != nil {
+						ms := (*msLLHookStruct)(unsafe.Pointer(lParam))
+						(*cb)(ms.Pt.X, ms.Pt.Y)
+					}
+				}
+			}
+		case wmMouseWheel:
 			if gh := activeHotkey.Load(); gh != nil {
 				gh.detector.OnMouseActivity()
 			}

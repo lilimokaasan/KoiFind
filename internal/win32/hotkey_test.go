@@ -80,3 +80,26 @@ func TestDoubleTapDetectorIgnoresLongHoldAndSlowInterval(t *testing.T) {
 		t.Fatal("slow second tap should not trigger")
 	}
 }
+
+func TestDoubleTapDetectorMeasuresInterTapGap(t *testing.T) {
+	d := NewDoubleTapDetector("ctrl", 380, 280)
+	t0 := time.Now()
+
+	// Tap 1 released at +60ms; tap 2 pressed at +360ms (300ms gap <= 380ms), held 120ms (<= 280ms).
+	// Total release-to-release is 420ms, which previously failed even though the gap was 300ms.
+	d.OnKey(vkLControl, true, t0)
+	d.OnKey(vkLControl, false, t0.Add(60*time.Millisecond))
+	d.OnKey(vkLControl, true, t0.Add(360*time.Millisecond))
+	if !d.OnKey(vkLControl, false, t0.Add(480*time.Millisecond)) {
+		t.Fatal("natural double-tap with 300ms gap and 120ms second hold should trigger")
+	}
+
+	// Gap > 380ms must still NOT trigger.
+	t1 := t0.Add(2 * time.Second)
+	d.OnKey(vkLControl, true, t1)
+	d.OnKey(vkLControl, false, t1.Add(50*time.Millisecond))
+	d.OnKey(vkLControl, true, t1.Add(450*time.Millisecond)) // 400ms gap > 380ms
+	if d.OnKey(vkLControl, false, t1.Add(500*time.Millisecond)) {
+		t.Fatal("gap > 380ms should not trigger")
+	}
+}

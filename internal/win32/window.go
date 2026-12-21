@@ -3,6 +3,7 @@ package win32
 import (
 	"fmt"
 	"math"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -21,8 +22,11 @@ const (
 	wsExToolWindow = 0x00000080
 	wsExLayered    = 0x00080000
 
+	gwlStyle   = ^uintptr(15) // -16
 	gwlExStyle = ^uintptr(19) // -20
 	lwaAlpha   = 0x00000002
+
+	gaRootOwner = 3
 
 	wmDestroy     = 0x0002
 	wmMove        = 0x0003
@@ -41,10 +45,11 @@ const (
 	animShowDuration = 200 * time.Millisecond
 	animHideDuration = 160 * time.Millisecond
 
-	wmKoiFindShow   = wmApp + 10
-	wmKoiFindToggle = wmApp + 11
-	wmKoiFindExec   = wmApp + 12
-	wmKoiFindTray   = wmApp + 20
+	wmKoiFindShow      = wmApp + 10
+	wmKoiFindToggle    = wmApp + 11
+	wmKoiFindExec      = wmApp + 12
+	wmKoiFindMouseDown = wmApp + 13
+	wmKoiFindTray      = wmApp + 20
 
 	waInactive = 0
 	htCaption  = 2
@@ -162,6 +167,9 @@ var (
 	procSetLayeredWindowAttributes    = modUser32.NewProc("SetLayeredWindowAttributes")
 	procSetTimer                      = modUser32.NewProc("SetTimer")
 	procKillTimer                     = modUser32.NewProc("KillTimer")
+	procWindowFromPoint               = modUser32.NewProc("WindowFromPoint")
+	procGetAncestor                   = modUser32.NewProc("GetAncestor")
+	procIsWindow                      = modUser32.NewProc("IsWindow")
 
 	procDwmSetWindowAttribute       = modDwmapi.NewProc("DwmSetWindowAttribute")
 	procDwmExtendFrameIntoClientArea = modDwmapi.NewProc("DwmExtendFrameIntoClientArea")
@@ -203,6 +211,7 @@ type AppWindow struct {
 	acrylicActive  bool
 	ownPID         uint32
 	shownAt        time.Time
+	prevFgHwnd     windows.Handle
 	animState      animMode
 	animStartAt    time.Time
 	animStartAlpha float64
@@ -364,6 +373,10 @@ func appWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		win.Toggle()
 		return 0
 
+	case wmKoiFindMouseDown:
+		win.handleGlobalMouseDown(int32(uint32(wParam)), int32(uint32(lParam)))
+		return 0
+
 	case wmKoiFindTray:
 		if win.tray != nil {
 			win.tray.HandleMessage(lParam)
@@ -410,9 +423,9 @@ func appWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		low := uint16(wParam & 0xFFFF)
 		if low == waInactive {
 			trayBusy := win.tray != nil && win.tray.menuOpen
-			inGrace := !win.shownAt.IsZero() && time.Since(win.shownAt) < 450*time.Millisecond
+			inGrace := !win.shownAt.IsZero() && time.Since(win.shownAt) < 220*time.Millisecond
 			nextHwnd := windows.Handle(lParam)
-			if !win.opts.Pinned && !trayBusy && !inGrace && win.animState != animHiding && !shouldKeepOpenForWindow(win.hwnd, nextHwnd, win.ownPID) {
+			if win.visible && !win.opts.Pinned && !trayBusy && !inGrace && win.animState != animHiding && !shouldKeepOpenForWindow(win.hwnd, nextHwnd, win.ownPID) {
 				logging.Info("Hiding window on WA_INACTIVE (nextHwnd=0x%X class=%q)", uintptr(nextHwnd), windowClassName(nextHwnd))
 				win.Hide()
 			}
@@ -458,6 +471,14 @@ func (w *AppWindow) PostShow() {
 		return
 	}
 	procPostMessageW.Call(uintptr(w.hwnd), wmKoiFindShow, 0, 0)
+}
+
+// PostMouseDown safely forwards a global mouse-down screen coordinate to the UI thread.
+func (w *AppWindow) PostMouseDown(x, y int32) {
+	if w == nil || w.hwnd == 0 {
+		return
+	}
+	procPostMessageW.Call(uintptr(w.hwnd), wmKoiFindMouseDown, uintptr(uint32(x)), uintptr(uint32(y)))
 }
 
 func (w *AppWindow) drainExecQueue() {
@@ -699,18 +720,18 @@ func (w *AppWindow) finishShowImmediate() {
 
 func (w *AppWindow) finishHideImmediate() {
 	w.stopAnimTimer()
-	w.animState = animIdle
+	w.visible = false
 	w.animCurAlpha = 0
 	if w.webview != nil {
 		w.webview.Hide()
 	}
 	procShowWindow.Call(uintptr(w.hwnd), swHide)
+	w.animState = animIdle
 	w.setLayered(false)
 	procSetWindowPos.Call(uintptr(w.hwnd), 0, uintptr(w.baseX), uintptr(w.baseY), 0, 0, uintptr(swpNoSize|swpNoZOrder|swpNoActivate))
 	if w.webview != nil {
 		w.webview.Eval("window.__koifindResetShell && window.__koifindResetShell();")
 	}
-	w.visible = false
 }
 
 func (w *AppWindow) stepAnimation() {
@@ -780,6 +801,9 @@ func (w *AppWindow) showAndFocus(source string) {
 	procSetWindowPos.Call(uintptr(w.hwnd), hwndTopmost, uintptr(w.baseX), uintptr(w.animStartY), 0, 0, uintptr(swpNoSize|swpNoActivate))
 
 	fg, _, _ := procGetForegroundWindow.Call()
+	if fg != 0 && windows.Handle(fg) != w.hwnd && !shouldKeepOpenForWindow(w.hwnd, windows.Handle(fg), w.ownPID) {
+		w.prevFgHwnd = windows.Handle(fg)
+	}
 	curTID, _, _ := procGetCurrentThreadId.Call()
 	var fgTID uintptr
 	if fg != 0 {
@@ -867,6 +891,59 @@ func windowClassName(h windows.Handle) string {
 	return windows.UTF16ToString(buf[:n])
 }
 
+func (w *AppWindow) handleGlobalMouseDown(x, y int32) {
+	if w.hwnd == 0 || !w.visible || w.animState == animHiding || w.opts.Pinned {
+		return
+	}
+	if w.tray != nil && w.tray.menuOpen {
+		return
+	}
+	if !w.shownAt.IsZero() && time.Since(w.shownAt) < 120*time.Millisecond {
+		return
+	}
+	var r rect
+	procGetWindowRect.Call(uintptr(w.hwnd), uintptr(unsafe.Pointer(&r)))
+	if x >= r.Left && x <= r.Right && y >= r.Top && y <= r.Bottom {
+		return
+	}
+	pt := point{X: x, Y: y}
+	clickedRaw, _, _ := procWindowFromPoint.Call(uintptr(*(*uint64)(unsafe.Pointer(&pt))))
+	clicked := windows.Handle(clickedRaw)
+	if clicked != 0 && shouldKeepOpenForWindow(w.hwnd, clicked, w.ownPID) {
+		return
+	}
+	logging.Info("Hiding window on outside click (x=%d y=%d class=%q)", x, y, windowClassName(clicked))
+	w.Hide()
+}
+
+func isWebView2PopupWindow(h windows.Handle) bool {
+	if h == 0 {
+		return false
+	}
+	style, _, _ := procGetWindowLongPtrW.Call(uintptr(h), gwlStyle)
+	if style&wsPopup == 0 {
+		return false
+	}
+	var pid uint32
+	procGetWindowThreadProcessId.Call(uintptr(h), uintptr(unsafe.Pointer(&pid)))
+	if pid == 0 {
+		return false
+	}
+	hProc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(hProc)
+
+	var buf [windows.MAX_PATH]uint16
+	size := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(hProc, 0, &buf[0], &size); err != nil {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(windows.UTF16ToString(buf[:size])))
+	return base == "msedgewebview2.exe"
+}
+
 func shouldKeepOpenForWindow(mainHwnd, nextHwnd windows.Handle, ownPID uint32) bool {
 	if nextHwnd == 0 {
 		return false
@@ -877,6 +954,9 @@ func shouldKeepOpenForWindow(mainHwnd, nextHwnd windows.Handle, ownPID uint32) b
 	if isChild, _, _ := procIsChild.Call(uintptr(mainHwnd), uintptr(nextHwnd)); isChild != 0 {
 		return true
 	}
+	if rootOwner, _, _ := procGetAncestor.Call(uintptr(nextHwnd), gaRootOwner); windows.Handle(rootOwner) == mainHwnd {
+		return true
+	}
 	if ownPID != 0 {
 		var nextPID uint32
 		procGetWindowThreadProcessId.Call(uintptr(nextHwnd), uintptr(unsafe.Pointer(&nextPID)))
@@ -885,12 +965,32 @@ func shouldKeepOpenForWindow(mainHwnd, nextHwnd windows.Handle, ownPID uint32) b
 		}
 	}
 	cls := windowClassName(nextHwnd)
-	for _, prefix := range []string{"SoPY_", "Sogou_", "MSCTFIME", "IME", "CicMarshalWndClass", "Chrome_WidgetWin"} {
+	for _, prefix := range []string{"SoPY_", "Sogou_", "MSCTFIME", "IME", "CicMarshalWndClass"} {
 		if strings.HasPrefix(cls, prefix) {
 			return true
 		}
 	}
+	if strings.HasPrefix(cls, "Chrome_WidgetWin") && isWebView2PopupWindow(nextHwnd) {
+		return true
+	}
 	return false
+}
+
+// HideAndRestoreFocus hides the launcher and returns keyboard focus to the previous window.
+func (w *AppWindow) HideAndRestoreFocus() {
+	if w.hwnd == 0 {
+		return
+	}
+	prev := w.prevFgHwnd
+	w.prevFgHwnd = 0
+	w.Hide()
+	if prev != 0 && prev != w.hwnd {
+		isWin, _, _ := procIsWindow.Call(uintptr(prev))
+		isVis, _, _ := procIsWindowVisible.Call(uintptr(prev))
+		if isWin != 0 && isVis != 0 {
+			procSetForegroundWindow.Call(uintptr(prev))
+		}
+	}
 }
 
 // Toggle shows or hides the launcher window.
@@ -899,9 +999,11 @@ func (w *AppWindow) Toggle() {
 		return
 	}
 	vis, _, _ := procIsWindowVisible.Call(uintptr(w.hwnd))
-	if vis != 0 && w.animState != animHiding {
-		w.Hide()
+	if (vis != 0 || w.visible) && w.animState != animHiding {
+		logging.Info("Toggle hiding window")
+		w.HideAndRestoreFocus()
 	} else {
+		logging.Info("Toggle showing window")
 		w.showAndFocus("hotkey")
 	}
 }

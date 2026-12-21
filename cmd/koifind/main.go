@@ -252,6 +252,11 @@ func main() {
 			}
 		},
 	)
+	hotkey.SetMouseDownHandler(func(x, y int32) {
+		if aw := appWinPtr.Load(); aw != nil {
+			aw.PostMouseDown(x, y)
+		}
+	})
 	defer hotkey.Stop()
 
 	winOpts := win32.WindowOptions{
